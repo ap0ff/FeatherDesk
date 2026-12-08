@@ -207,6 +207,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
     } else if msg == WM_INPUTLANGCHANGE || msg == WM_SETTINGCHANGE {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    } else if msg == 0x0010 {
+        if PLAYING.load(Ordering::SeqCst) {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return LRESULT(0);
+        }
     } else if msg == WM_DESTROY {
         PREVIEW_GEN.fetch_add(1, Ordering::SeqCst);
         PostQuitMessage(0);
@@ -1700,7 +1705,7 @@ unsafe fn play_video(info: &EmbeddedInfo, _unused: Option<()>) {
             };
             video_ctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&r));
         }
-        let trim_every = 30u32;
+        let trim_every = 15u32;
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
 
         let mut frames: u32 = 0;
