@@ -110,6 +110,7 @@ const TRAY_ID: u32 = 1;
 const TRAY_EXIT_ID: u32 = 1;
 const TRAY_PAUSE_ID: u32 = 2;
 const TRAY_MUTE_ID: u32 = 3;
+const WM_APP_WALLPAPERS_SCANNED: u32 = WM_APP + 2;
 
 const SPI_GETDESKWALLPAPER: SYSTEM_PARAMETERS_INFO_ACTION = SYSTEM_PARAMETERS_INFO_ACTION(0x0053);
 const SPI_SETDESKWALLPAPER: SYSTEM_PARAMETERS_INFO_ACTION = SYSTEM_PARAMETERS_INFO_ACTION(0x0056);
@@ -134,8 +135,15 @@ static PREVIEW_GEN: AtomicU64 = AtomicU64::new(0);
 static PREV_WALLPAPER: Mutex<Option<String>> = Mutex::new(None);
 static PLAYER_TITLE: Mutex<Option<String>> = Mutex::new(None);
 static LANG_AR: AtomicBool = AtomicBool::new(true);
+static DISCOVERED_WALLPAPERS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+static WALLPAPER_SCAN_STARTED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APP_WALLPAPERS_SCANNED {
+        refresh_wallpapers_list();
+        set_info(if LANG_AR.load(Ordering::SeqCst) { "اكتمل البحث عن الخلفيات" } else { "Wallpaper search complete" });
+        return LRESULT(0);
+    }
     if msg == WM_COMMAND {
         let id = (wparam.0 & 0xFFFF) as u32;
         let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -404,22 +412,76 @@ unsafe fn toggle_audio_mute() {
 }
 
 fn background_exes() -> Vec<std::path::PathBuf> {
-    let mut v: Vec<std::path::PathBuf> = Vec::new();
-    let wp_dir = wallpapers_dir();
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    for dir in std::iter::once(wp_dir).chain(exe_dir.into_iter()) {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                let ok_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
-                if ok_file && n.ends_with("_wallpaper.exe") && !v.contains(&e.path()) {
-                    v.push(e.path());
-                }
+    let mut v = DISCOVERED_WALLPAPERS.lock().unwrap().clone();
+    if v.is_empty() {
+        v.extend(find_wallpapers_in_dirs([wallpapers_dir(), std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default()]));
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn is_standalone_wallpaper(path: &std::path::Path) -> bool {
+    path.extension().map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false)
+        && read_embedded_info(path).is_some()
+}
+
+fn find_wallpapers_in_dirs(dirs: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) && is_standalone_wallpaper(&path) {
+                found.push(path);
             }
         }
     }
-    v.sort();
-    v
+    found
+}
+
+fn start_wallpaper_search(hwnd: HWND) {
+    if WALLPAPER_SCAN_STARTED.swap(true, Ordering::SeqCst) { return; }
+    let hwnd = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let mut roots = Vec::new();
+        if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            roots.push(exe_dir);
+        }
+        roots.push(wallpapers_dir());
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            for name in ["Desktop", "Downloads", "Documents", "Videos", "Pictures"] {
+                roots.push(std::path::PathBuf::from(&profile).join(name));
+            }
+        }
+        for letter in b'A'..=b'Z' {
+            let root = std::path::PathBuf::from(format!("{}:\\", letter as char));
+            if root.is_dir() { roots.push(root); }
+        }
+
+        let mut found = Vec::new();
+        let mut pending = roots;
+        while let Some(dir) = pending.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(kind) = entry.file_type() else { continue };
+                    if kind.is_file() {
+                        if is_standalone_wallpaper(&path) { found.push(path); }
+                    } else if kind.is_dir() && !kind.is_symlink() {
+                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        if !matches!(name.as_str(), "$recycle.bin" | "system volume information" | "windows" | "windowsapps" | "node_modules") {
+                            pending.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        *DISCOVERED_WALLPAPERS.lock().unwrap() = found;
+        unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut core::ffi::c_void)), WM_APP_WALLPAPERS_SCANNED, WPARAM(0), LPARAM(0)); }
+    });
 }
 
 unsafe fn refresh_wallpapers_list() {
@@ -1851,24 +1913,49 @@ unsafe fn toggle_auto_startup() {
         REG_SZ,
     };
     let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let val_name = wide("ap0f_wallpaper");
+    let val_name = wide("FeatherDesk");
+    let wallpaper_val_name = wide("FeatherDeskWallpaper");
+    let legacy_val_name = wide("ap0f_wallpaper");
     let mut hkey = HKEY::default();
     if RegCreateKeyW(HKEY_CURRENT_USER, subkey, &mut hkey).is_ok() {
         let mut sz = 0u32;
         let exists = RegQueryValueExW(hkey, val_name, None, None, None, Some(&mut sz)).is_ok();
         if exists {
             let _ = RegDeleteValueW(hkey, val_name);
+            let _ = RegDeleteValueW(hkey, wallpaper_val_name);
+            let _ = RegDeleteValueW(hkey, legacy_val_name);
             set_info("تم إيقاف التشغيل التلقائي مع ويندوز");
-        } else if let Ok(exe) = std::env::current_exe() {
-            let cmd = format!("\"{}\"", exe.to_string_lossy());
-            let mut w: Vec<u16> = cmd.encode_utf16().collect();
-            w.push(0);
-            let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
-            let _ = RegSetValueExW(hkey, val_name, Some(0), REG_SZ, Some(bytes));
-            set_info("تم تفعيل التشغيل التلقائي مع ويندوز ✓");
+        } else if let (Some(selected), Ok(exe)) = (selected_wallpaper_path(), std::env::current_exe()) {
+            let _ = RegDeleteValueW(hkey, legacy_val_name);
+            let write_value = |name, path: &std::path::Path| {
+                let cmd = format!("\"{}\"", path.to_string_lossy());
+                let mut w: Vec<u16> = cmd.encode_utf16().collect();
+                w.push(0);
+                let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
+                RegSetValueExW(hkey, name, Some(0), REG_SZ, Some(bytes)).is_ok()
+            };
+            let panel_ok = write_value(val_name, &exe);
+            let wallpaper_ok = write_value(wallpaper_val_name, &selected);
+            if panel_ok && wallpaper_ok {
+                set_info(if LANG_AR.load(Ordering::SeqCst) { "سيعمل التطبيق والخلفية عند بدء ويندوز" } else { "The app and selected wallpaper will start with Windows" });
+            } else if panel_ok {
+                set_info(if LANG_AR.load(Ordering::SeqCst) { "سيعمل التطبيق عند بدء ويندوز؛ اختر خلفية لتشغيلها تلقائياً" } else { "App startup enabled; select a wallpaper first to start it too" });
+            } else {
+                set_info(if LANG_AR.load(Ordering::SeqCst) { "تعذر تفعيل التشغيل التلقائي" } else { "Could not enable auto startup" });
+            }
+        } else {
+            set_info(if LANG_AR.load(Ordering::SeqCst) { "اختر خلفية من القائمة أولاً" } else { "Select a wallpaper from the list first" });
         }
         let _ = RegCloseKey(hkey);
     }
+}
+
+fn selected_wallpaper_path() -> Option<std::path::PathBuf> {
+    let panel = HWND(PANEL.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+    let lb = unsafe { GetDlgItem(Some(panel), IDC_LB_WALLPAPERS as i32).ok()? };
+    let idx = unsafe { SendMessageW(lb, LB_GETCURSEL, None, None).0 as i32 };
+    let exes = background_exes();
+    if idx >= 0 { exes.get(idx as usize).cloned() } else { None }
 }
 
 unsafe fn apply_theme(hwnd: HWND, dark: bool) {
@@ -2544,6 +2631,7 @@ unsafe fn run() -> i32 {
 
     let panel = create_panel();
     PANEL.store(panel.0 as isize, Ordering::SeqCst);
+    start_wallpaper_search(panel);
     if let Ok(v) = std::env::var("WPMAGIC_VIDEO") {
         if !v.is_empty() {
             *VIDEO_PATH.lock().unwrap() = Some(v.clone());
