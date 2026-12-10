@@ -18,9 +18,25 @@ cargo build --release
 
 | File | Purpose |
 | --- | --- |
-| `target\release\wpmagic.exe` (`wallpaper.exe`) | لوحة التحكم بالخلفيات المتحركة / Video wallpaper control panel |
-| `target\release\customize.exe` (`customize.exe`) | أداة تجميل ويندوز المستقلة (شريط المهام، الساعة، المجلدات) |
+| `target\release\wpmagic.exe` | لوحة التحكم بالخلفيات المتحركة / Video wallpaper control panel |
 | `target\release\builder.exe` | أداة سطر أوامر لبناء خلفية بدون واجهة / CLI packager |
+
+## Create a portable wallpaper / إنشاء خلفية قابلة للإرسال
+
+On a Windows development PC with Rust installed, run:
+
+```powershell
+.\build-wallpaper.ps1 .\my-video.mp4 "$env:USERPROFILE\Desktop\MyWallpaper.exe"
+```
+
+The output `.exe` contains both the player and the video. Send that one file to
+another 64-bit Windows PC and run it; the project, Rust, and builder are not
+needed on the receiving PC. The target PC still needs Windows Media Foundation
+and a codec that supports the video. Use an MP4 encoded with H.264 for broad
+compatibility. CLI-built wallpapers are muted. The wallpaper is shown on the
+primary display.
+
+The executable is unsigned, so Windows may show an unknown-publisher warning.
 
 ## لوحة التحكم / Control panel
 
@@ -44,6 +60,10 @@ builder.exe <video> <output.exe> [mute|sound]
 ```powershell
 builder.exe sample.mp4 wpmagic_background.exe
 ```
+
+The output path argument is used exactly as provided. Run the builder next to
+`wpmagic.exe`; it uses that executable as the player stub. The final, muted
+wallpaper executable is self-contained and can be copied by itself.
 
 ## كيف يعمل / How it works
 
